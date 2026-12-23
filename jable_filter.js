@@ -2,7 +2,7 @@
     'use strict';
 
     // ==================== 1. 影片篩選器模組 ====================
-    const LAST_UPDATED = "2026-12-23 08:30";
+    const LAST_UPDATED = "2026-10-14 08:30";
 
     const rawNames = [
         "小栗操","朝妃莉緒","清野咲","白峰美羽","香川杏","三雲彩葉","白石茉莉奈","皆瀨明里","竹内有紀","月野江翠","三葉千春","月乃露娜","釋愛麗絲","幸村泉希","天音流菜","日高由愛","田村香奈","松岡美櫻","白石麻友","春日日音","與田鈴","山石麻衣香","井上桃",
@@ -26,15 +26,19 @@
     console.log(`[遠端腳本] 目前載入名單共 ${rawNames.length} 人（去重後 ${filterNames.length} 人）`);
     if (uniqueDuplicates.length > 0) {
         console.warn(`[遠端腳本] ⚠️ 發現重複人名 (${uniqueDuplicates.length} 個)：`, uniqueDuplicates);
+    } else {
+        console.log(`[遠端腳本] 名單檢查正常，無重複人名。`);
     }
 
     function shouldHide(title, name) {
         if (!title.includes(name)) return false;
+
         const otherNamesFound = filterNames.filter(n => n !== name && title.includes(n));
         if (otherNamesFound.length > 0) return false;
 
         const parts = title.trim().split(/\s+/);
         const nameIndex = parts.indexOf(name);
+
         if (nameIndex !== -1) {
             const blacklistKeywords = ['中出', '無套', '巨乳', '解禁', '新人', '作品', '限定', '特別', '完全'];
             if (nameIndex > 0) {
@@ -67,6 +71,7 @@
 
     function initObserver() {
         const observerTarget = document.getElementById('site-content') || document.body;
+
         if (!observerTarget || (observerTarget === document.body && !document.getElementById('site-content'))) {
             setTimeout(initObserver, 50);
             return;
@@ -81,7 +86,7 @@
 
     initObserver();
 
-    // ==================== 2. m3u8 偵測與硬碟直寫下載器模組 ====================
+    // ==================== 2. m3u8 偵測與 AES-128 硬碟直寫下載器 ====================
     const TAB_ID = 'jable_tab_' + Math.random().toString(36).slice(2, 9);
     const QUEUE_KEY = 'jable_dl_queue';
     const MGR_KEY = 'jable_dl_manager';
@@ -134,7 +139,7 @@
                     timeout: 30000,
                     onload: (res) => {
                         if (res.status >= 200 && res.status < 300) {
-                            resolve(responseType === 'blob' ? res.response : res.responseText);
+                            resolve(responseType === 'text' ? res.responseText : res.response);
                         } else if (left > 0) {
                             setTimeout(() => attempt(left - 1), 2500);
                         } else {
@@ -161,6 +166,25 @@
         });
     }
 
+    function hexToBytes(hex) {
+        const cleanHex = hex.replace(/^0x/i, '').padStart(32, '0');
+        const bytes = new Uint8Array(16);
+        for (let i = 0; i < 16; i++) {
+            bytes[i] = parseInt(cleanHex.slice(i * 2, i * 2 + 2), 16);
+        }
+        return bytes;
+    }
+
+    function seqToIvBytes(seq) {
+        const bytes = new Uint8Array(16);
+        let n = BigInt(seq);
+        for (let i = 15; i >= 0; i--) {
+            bytes[i] = Number(n & 0xffn);
+            n >>= 8n;
+        }
+        return bytes;
+    }
+
     async function processQueue() {
         if (!dirHandle || localWorking) return;
 
@@ -184,29 +208,90 @@
 
             const text = await gmFetchWithRetry(task.url, task.pageUrl, 'text', 3);
             const baseUrl = task.url.substring(0, task.url.lastIndexOf('/') + 1);
-            const tsUrls = text.split('\n')
-                .map(l => l.trim())
-                .filter(l => l && !l.startsWith('#'))
-                .map(l => l.startsWith('http') ? l : baseUrl + l);
+            const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
 
-            if (tsUrls.length === 0) throw new Error('無切片內容');
+            let mediaSequence = 0;
+            let keyInfo = null;
+            const tsItems = [];
+
+            for (const line of lines) {
+                if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                    mediaSequence = parseInt(line.split(':')[1], 10) || 0;
+                } else if (line.startsWith('#EXT-X-KEY:')) {
+                    const methodMatch = line.match(/METHOD=([^,]+)/i);
+                    const method = methodMatch ? methodMatch[1].toUpperCase() : 'NONE';
+                    if (method === 'AES-128') {
+                        const uriMatch = line.match(/URI="([^"]+)"/i);
+                        const ivMatch = line.match(/IV=(0x[0-9a-fA-F]+)/i);
+                        if (uriMatch) {
+                            const keyUrl = uriMatch[1].startsWith('http')
+                                ? uriMatch[1]
+                                : new URL(uriMatch[1], baseUrl).href;
+                            keyInfo = {
+                                uri: keyUrl,
+                                ivBytes: ivMatch ? hexToBytes(ivMatch[1]) : null
+                            };
+                        }
+                    } else if (method === 'NONE') {
+                        keyInfo = null;
+                    }
+                } else if (!line.startsWith('#')) {
+                    const segUrl = line.startsWith('http')
+                        ? line
+                        : new URL(line, baseUrl).href;
+                    tsItems.push({
+                        url: segUrl,
+                        seq: mediaSequence + tsItems.length,
+                        keyInfo: keyInfo
+                    });
+                }
+            }
+
+            if (tsItems.length === 0) throw new Error('無切片內容');
+
+            const keyCache = new Map();
+            async function getCryptoKey(uri) {
+                if (keyCache.has(uri)) return keyCache.get(uri);
+                const keyBuf = await gmFetchWithRetry(uri, task.pageUrl, 'arraybuffer', 3);
+                const cryptoKey = await crypto.subtle.importKey(
+                    'raw',
+                    keyBuf,
+                    { name: 'AES-CBC' },
+                    false,
+                    ['decrypt']
+                );
+                keyCache.set(uri, cryptoKey);
+                return cryptoKey;
+            }
 
             const batchSize = 8;
-            for (let i = 0; i < tsUrls.length; i += batchSize) {
+            for (let i = 0; i < tsItems.length; i += batchSize) {
                 if (!getQueue().some(item => item.url === task.url)) {
                     throw new Error('任務已取消');
                 }
 
-                const batch = tsUrls.slice(i, i + batchSize);
-                const chunk = await Promise.all(
-                    batch.map(u => gmFetchWithRetry(u, task.pageUrl, 'blob', 3))
+                const batch = tsItems.slice(i, i + batchSize);
+                const chunks = await Promise.all(
+                    batch.map(async (seg) => {
+                        const rawBuf = await gmFetchWithRetry(seg.url, task.pageUrl, 'arraybuffer', 3);
+                        if (seg.keyInfo) {
+                            const cryptoKey = await getCryptoKey(seg.keyInfo.uri);
+                            const iv = seg.keyInfo.ivBytes || seqToIvBytes(seg.seq);
+                            return await crypto.subtle.decrypt(
+                                { name: 'AES-CBC', iv },
+                                cryptoKey,
+                                rawBuf
+                            );
+                        }
+                        return rawBuf;
+                    })
                 );
 
-                for (const blob of chunk) {
-                    await writable.write(blob);
+                for (const buf of chunks) {
+                    await writable.write(buf);
                 }
 
-                const pct = Math.min(100, Math.round(((i + batchSize) / tsUrls.length) * 100));
+                const pct = Math.min(100, Math.round(((i + batchSize) / tsItems.length) * 100));
                 const latestQ = getQueue();
                 const cur = latestQ.find(item => item.url === task.url);
                 if (cur) {
@@ -339,7 +424,6 @@
             const row = document.createElement('div');
             row.style.cssText = 'margin-bottom:6px;padding:6px;background:#27272a;border-radius:4px;';
 
-            // 顯示完整 m3u8 路徑
             const urlText = document.createElement('div');
             urlText.textContent = url;
             urlText.title = url;
@@ -386,7 +470,6 @@
         }
     }
 
-    // 補充掃描：讀取頁面內嵌 script 中的 hlsUrl 與 performance 網路紀錄
     function scanExistingM3u8() {
         try {
             const entries = performance.getEntriesByType('resource');
@@ -436,7 +519,6 @@
         initDownloaderUI();
     }
 
-    // 攔截 fetch 與 XHR
     const origFetch = window.fetch;
     window.fetch = async function (...args) {
         const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url);
