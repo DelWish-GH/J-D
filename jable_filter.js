@@ -217,12 +217,12 @@
             for (const line of lines) {
                 if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
                     mediaSequence = parseInt(line.split(':')[1], 10) || 0;
-                } else if (line.startsWith('#EXT-X-KEY:')) {
-                    const methodMatch = line.match(/METHOD=([^,]+)/i);
+                } else if (line.startsWith('#EXT-X-KEY')) {
+                    const methodMatch = line.match(/METHOD\s*=\s*([^,\s]+)/i);
                     const method = methodMatch ? methodMatch[1].toUpperCase() : 'NONE';
                     if (method === 'AES-128') {
-                        const uriMatch = line.match(/URI="([^"]+)"/i);
-                        const ivMatch = line.match(/IV=(0x[0-9a-fA-F]+)/i);
+                        const uriMatch = line.match(/URI\s*=\s*["']?([^"',\s]+)["']?/i);
+                        const ivMatch = line.match(/IV\s*=\s*(0x[0-9a-fA-F]+)/i);
                         if (uriMatch) {
                             const keyUrl = uriMatch[1].startsWith('http')
                                 ? uriMatch[1]
@@ -231,6 +231,9 @@
                                 uri: keyUrl,
                                 ivBytes: ivMatch ? hexToBytes(ivMatch[1]) : null
                             };
+                            console.log('[Jable DL] 偵測到 AES-128 加密:', keyInfo);
+                        } else {
+                            throw new Error('解析 #EXT-X-KEY 的 URI 失敗: ' + line);
                         }
                     } else if (method === 'NONE') {
                         keyInfo = null;
@@ -253,9 +256,13 @@
             async function getCryptoKey(uri) {
                 if (keyCache.has(uri)) return keyCache.get(uri);
                 const keyBuf = await gmFetchWithRetry(uri, task.pageUrl, 'arraybuffer', 3);
+                const keyBytes = new Uint8Array(keyBuf);
+                if (keyBytes.length !== 16) {
+                    throw new Error(`金鑰長度異常 (${keyBytes.length} bytes)`);
+                }
                 const cryptoKey = await crypto.subtle.importKey(
                     'raw',
-                    keyBuf,
+                    keyBytes,
                     { name: 'AES-CBC' },
                     false,
                     ['decrypt']
@@ -272,18 +279,25 @@
 
                 const batch = tsItems.slice(i, i + batchSize);
                 const chunks = await Promise.all(
-                    batch.map(async (seg) => {
+                    batch.map(async (seg, idx) => {
                         const rawBuf = await gmFetchWithRetry(seg.url, task.pageUrl, 'arraybuffer', 3);
+                        let outBuf = rawBuf;
                         if (seg.keyInfo) {
                             const cryptoKey = await getCryptoKey(seg.keyInfo.uri);
                             const iv = seg.keyInfo.ivBytes || seqToIvBytes(seg.seq);
-                            return await crypto.subtle.decrypt(
+                            outBuf = await crypto.subtle.decrypt(
                                 { name: 'AES-CBC', iv },
                                 cryptoKey,
-                                rawBuf
+                                new Uint8Array(rawBuf)
                             );
                         }
-                        return rawBuf;
+                        if (i === 0 && idx === 0) {
+                            const firstByte = new Uint8Array(outBuf)[0];
+                            if (firstByte !== 0x47) {
+                                throw new Error(`解密後檔頭異常: 0x${firstByte.toString(16)} (非 0x47)`);
+                            }
+                        }
+                        return outBuf;
                     })
                 );
 
